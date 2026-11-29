@@ -95,11 +95,10 @@ export function Grid({
 
 	const sheet = controller.selectedSheet();
 	const geometry = controller.sheetGeometry(sheet);
-	// The row/column counts are pulled out as plain numbers: the compiler cannot
-	// see inside the controller, so a `geometry.rows` sitting in a dependency
-	// array reads as a property of an object it believes may be mutated later,
-	// and it gives up on memoizing everything downstream.
-	const { rows: rowCount, cols: colCount } = geometry;
+	// Callbacks read the extent from the controller when they run, never from
+	// `geometry`: the compiler cannot see inside the controller, so anything
+	// derived from this render's geometry in a dependency array reads as
+	// possibly mutated later, and it gives up memoizing everything downstream.
 
 	const draw = useCallback(
 		function draw(): void {
@@ -179,14 +178,16 @@ export function Grid({
 			scroller.scrollLeft + scroller.clientWidth >
 			scroller.scrollWidth - ROW_HEADER_WIDTH - 300;
 		if (nearBottom || nearRight) {
+			const sheet = controller.selectedSheet();
+			const extent = controller.sheetGeometry(sheet);
 			controller.extendExtent(
-				controller.selectedSheet(),
-				Math.min(rowCount + (nearBottom ? 200 : 0), MAX_ROW),
-				Math.min(colCount + (nearRight ? 10 : 0), MAX_COLUMN),
+				sheet,
+				Math.min(extent.rows + (nearBottom ? 200 : 0), MAX_ROW),
+				Math.min(extent.cols + (nearRight ? 10 : 0), MAX_COLUMN),
 			);
 		}
 		draw();
-	}, [controller, draw, colCount, rowCount]);
+	}, [controller, draw]);
 
 	// ── coordinate helpers ──
 
@@ -392,21 +393,24 @@ export function Grid({
 			if (hit.zone === "corner") {
 				controller.view((model) => {
 					model.setSelectedCell(1, 1);
-					model.setSelectedRange(1, 1, rowCount, colCount);
+					const extent = controller.sheetGeometry(controller.selectedSheet());
+					model.setSelectedRange(1, 1, extent.rows, extent.cols);
 				});
 				return;
 			}
 			if (hit.zone === "colHeader") {
 				controller.view((model) => {
 					model.setSelectedCell(1, hit.col);
-					model.setSelectedRange(1, hit.col, rowCount, hit.col);
+					const extent = controller.sheetGeometry(controller.selectedSheet());
+					model.setSelectedRange(1, hit.col, extent.rows, hit.col);
 				});
 				return;
 			}
 			if (hit.zone === "rowHeader") {
 				controller.view((model) => {
 					model.setSelectedCell(hit.row, 1);
-					model.setSelectedRange(hit.row, 1, hit.row, colCount);
+					const extent = controller.sheetGeometry(controller.selectedSheet());
+					model.setSelectedRange(hit.row, 1, hit.row, extent.cols);
 				});
 				return;
 			}
@@ -425,16 +429,7 @@ export function Grid({
 			}
 			dragRef.current = { kind: "select" };
 		},
-		[
-			commitEdit,
-			controller,
-			editing,
-			colCount,
-			rowCount,
-			locate,
-			overFillHandle,
-			selectionRange,
-		],
+		[commitEdit, controller, editing, locate, overFillHandle, selectionRange],
 	);
 
 	const onPointerMove = useCallback(
@@ -719,7 +714,8 @@ export function Grid({
 				event.preventDefault();
 				controller.view((model) => {
 					model.setSelectedCell(1, 1);
-					model.setSelectedRange(1, 1, rowCount, colCount);
+					const extent = controller.sheetGeometry(controller.selectedSheet());
+					model.setSelectedRange(1, 1, extent.rows, extent.cols);
 				});
 				return;
 			}
@@ -766,8 +762,6 @@ export function Grid({
 			copySelection,
 			editing,
 			ensureVisible,
-			colCount,
-			rowCount,
 			paste,
 			selectionRange,
 			startEditing,
@@ -831,8 +825,8 @@ export function Grid({
 		return [];
 	}, [controller, menu]);
 
-	const totalWidth = (geometry.colOffsets[colCount] ?? 0) + ROW_HEADER_WIDTH;
-	const totalHeight = (geometry.rowOffsets[rowCount] ?? 0) + COL_HEADER_HEIGHT;
+	const totalWidth = (geometry.colOffsets[geometry.cols] ?? 0) + ROW_HEADER_WIDTH;
+	const totalHeight = (geometry.rowOffsets[geometry.rows] ?? 0) + COL_HEADER_HEIGHT;
 
 	// The scroll offset deliberately lives outside React: the canvas redraws
 	// from it on every scroll frame, and putting it in state would re-render
