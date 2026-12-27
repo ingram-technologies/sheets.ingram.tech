@@ -8,8 +8,8 @@
  * with our `private_key_jwt` assertion, and store the resulting project token
  * exactly as a pasted key is stored: verified, agent provisioned, encrypted.
  * Then back to where the user started, with a one-word status in the query
- * (`?ic=linked|denied|error`) the setup dialog turns into a toast. A failed
- * flow carries no data, so it lands on the default path.
+ * (`?ic=linked|denied|error`) the setup dialog turns into a toast. Only a
+ * link whose state cannot be verified lands on the default path.
  */
 
 import { icConnect } from "@/lib/ic-connect";
@@ -40,17 +40,25 @@ export async function GET(req: Request): Promise<Response> {
 
 	const result = icConnect.callback(req);
 	if (!result.ok) {
-		if (result.reason === "denied" || result.reason === "provider_error") {
+		if (result.reason === "invalid_state") {
 			return back(
 				DEFAULT_RETURN_PATH,
-				result.reason === "denied" ? "denied" : "error",
-				result.description ?? result.error,
+				"error",
+				"This link has expired or was started elsewhere. Try again.",
+			);
+		}
+		const failedFrom = safeReturnPath(result.data.returnTo);
+		if (result.reason === "missing_code") {
+			return back(
+				failedFrom,
+				"error",
+				"Ingram Cloud sent no authorization code.",
 			);
 		}
 		return back(
-			DEFAULT_RETURN_PATH,
-			"error",
-			"This link has expired or was started elsewhere. Try again.",
+			failedFrom,
+			result.reason === "denied" ? "denied" : "error",
+			result.description ?? result.error,
 		);
 	}
 	const { userId, verifier } = result.data;
