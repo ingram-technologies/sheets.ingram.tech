@@ -213,10 +213,11 @@ version and will replace it.
   `SHEETS_CREDENTIALS_KEY` via `src/lib/secrets.ts`). Two ways in:
   - **Link Ingram Cloud** (`src/lib/ic-oauth.ts`, the default) is IC's *app
     grant* (cloud.ingram.tech#261): `/internal/connect/ingram-cloud/start`
-    parks the user + PKCE verifier + nonce + return path in a signed cookie and
-    sends the browser to IC's `/oauth/authorize` with no `resource` and
-    `scope=tenant:*`; IC's console signs them in or up, picks/creates an org,
-    consents, and creates a project named after Sheets; `…/callback` checks
+    parks the user + PKCE verifier + return path in nk-auth's connect flow
+    cookie (`@ingram-tech/nk-auth/connect`, `src/lib/ic-connect.ts`: signed
+    with `BETTER_AUTH_SECRET`, single-use) and sends the browser to IC's
+    `/oauth/authorize` with no `resource` and `scope=runs:read runs:write`;
+    IC's console signs them in or up, picks/creates an org, consents, and creates a project named after Sheets; `…/callback` checks
     `state`/`iss`, redeems the code and stores the `tha_live_…` token. Sheets'
     identity to IC is a **Client ID Metadata Document**: `client_id` is the URL
     of `/oauth/client.json`, which declares `private_key_jwt` with `jwks_uri =

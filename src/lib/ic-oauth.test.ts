@@ -1,3 +1,4 @@
+import { createPkce } from "@ingram-tech/nk-auth/connect";
 import { createLocalJWKSet, exportPKCS8, generateKeyPair, jwtVerify } from "jose";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -12,9 +13,7 @@ import {
 	icOauthConfig,
 	IcOauthError,
 	jwksDocument,
-	readFlight,
 	safeReturnPath,
-	startFlight,
 } from "./ic-oauth";
 
 let pem: string;
@@ -87,35 +86,23 @@ describe("identity documents", () => {
 	});
 });
 
-describe("the in-flight cookie", () => {
-	it("round-trips, binds the user and the return path, and is the OAuth state", () => {
+describe("authorize and return", () => {
+	it("asks for an app grant with the flow's state and an S256 challenge", () => {
 		const c = cfg();
-		const { flight, cookie } = startFlight(c, "user_1", "/w/wb_abc");
-		expect(readFlight(c, cookie)).toEqual(flight);
-		expect(flight.returnTo).toBe("/w/wb_abc");
-		const u = new URL(authorizeUrl(c, flight));
-		expect(u.searchParams.get("state")).toBe(flight.nonce);
+		const pkce = createPkce();
+		const u = new URL(authorizeUrl(c, { state: "st", challenge: pkce.challenge }));
+		expect(u.searchParams.get("state")).toBe("st");
+		expect(u.searchParams.get("code_challenge")).toBe(pkce.challenge);
 		expect(u.searchParams.get("code_challenge_method")).toBe("S256");
 		expect(u.searchParams.get("scope")).toBe("runs:read runs:write");
 		expect(u.searchParams.has("resource")).toBe(false);
-	});
-
-	it("rejects a forged or foreign-secret cookie", () => {
-		const c = cfg();
-		const { cookie } = startFlight(c, "user_1", "/spreadsheets");
-		expect(readFlight(c, `${cookie}x`)).toBeNull();
-		expect(
-			readFlight(
-				c,
-				cookie.replace(/^./, (ch) => (ch === "A" ? "B" : "A")),
-			),
-		).toBeNull();
-		expect(readFlight({ ...c, stateSecret: "other" }, cookie)).toBeNull();
+		expect(u.toString()).not.toContain(pkce.verifier);
 	});
 
 	it("never returns to another origin", () => {
 		expect(safeReturnPath("https://evil.test/")).toBe("/spreadsheets");
 		expect(safeReturnPath("//evil.test/")).toBe("/spreadsheets");
+		expect(safeReturnPath("/\\evil.test/")).toBe("/spreadsheets");
 		expect(safeReturnPath(null)).toBe("/spreadsheets");
 		expect(safeReturnPath("/w/wb_x")).toBe("/w/wb_x");
 	});
@@ -124,7 +111,7 @@ describe("the in-flight cookie", () => {
 describe("code exchange", () => {
 	it("posts a PKCE + private_key_jwt exchange and returns the project token", async () => {
 		const c = cfg();
-		const { flight } = startFlight(c, "user_1", "/spreadsheets");
+		const { verifier } = createPkce();
 		const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
 			new Response(
 				JSON.stringify({
@@ -135,13 +122,13 @@ describe("code exchange", () => {
 				{ status: 200 },
 			),
 		);
-		const out = await exchangeCode(c, flight, "code123");
+		const out = await exchangeCode(c, verifier, "code123");
 		expect(out.token).toBe("tha_live_x");
 		const [url, init] = fetchMock.mock.calls[0] ?? [];
 		expect(url).toBe("https://api.cloud.ingram.tech/oauth/token");
 		const form = new URLSearchParams(String(init?.body));
 		expect(form.get("grant_type")).toBe("authorization_code");
-		expect(form.get("code_verifier")).toBe(flight.verifier);
+		expect(form.get("code_verifier")).toBe(verifier);
 		expect(form.get("client_assertion_type")).toBe(
 			"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
 		);
@@ -150,11 +137,11 @@ describe("code exchange", () => {
 
 	it("surfaces IC's error code", async () => {
 		const c = cfg();
-		const { flight } = startFlight(c, "user_1", "/spreadsheets");
+		const { verifier } = createPkce();
 		vi.spyOn(globalThis, "fetch").mockResolvedValue(
 			new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }),
 		);
-		await expect(exchangeCode(c, flight, "bad")).rejects.toMatchObject({
+		await expect(exchangeCode(c, verifier, "bad")).rejects.toMatchObject({
 			name: "IcOauthError",
 			code: "invalid_grant",
 		});

@@ -15,21 +15,15 @@
  *
  * Inert until `SHEETS_OAUTH_PRIVATE_KEY` (an RSA PKCS8 PEM, base64 accepted)
  * is set; paste keeps working either way. The in-flight request (user, PKCE
- * verifier, nonce, where to return) rides an HMAC-signed, short-lived cookie
- * between `start` and `callback`, and `state` is the nonce — so a callback
- * can only complete the link the same browser started, for the user it
- * started it for. Same design as depot's `ic-oauth.ts`.
+ * verifier, where to return) rides nk-auth's connect flow cookie between
+ * `start` and `callback` (`./ic-connect.ts`), so a callback can only complete
+ * the link the same browser started, for the user it started it for.
  */
 
 import "server-only";
 
-import {
-	createHash,
-	createHmac,
-	createPublicKey,
-	randomBytes,
-	timingSafeEqual,
-} from "node:crypto";
+import { safeNext } from "@ingram-tech/nk-auth/redirect";
+import { createPublicKey, randomBytes } from "node:crypto";
 import {
 	calculateJwkThumbprint,
 	type CryptoKey,
@@ -41,10 +35,7 @@ import { z } from "zod";
 
 const IC_API_BASE_DEFAULT = "https://api.cloud.ingram.tech";
 const IC_CONSOLE_URL_DEFAULT = "https://cloud.ingram.tech";
-/** How long a started link stays redeemable. */
-const FLIGHT_TTL_MS = 15 * 60 * 1000;
-export const FLIGHT_COOKIE = "sheets_ic_link";
-export const FLIGHT_COOKIE_PATH = "/internal/connect/ingram-cloud";
+const CONNECT_PATH = "/internal/connect/ingram-cloud";
 /** Where a finished link lands when the start request named nowhere. */
 export const DEFAULT_RETURN_PATH = "/spreadsheets";
 
@@ -57,8 +48,6 @@ export type IcOauthConfig = {
 	redirectUri: string;
 	jwksUri: string;
 	privateKeyPem: string;
-	/** HMAC secret for the in-flight cookie. */
-	stateSecret: string;
 };
 
 /** The app's canonical origin, no trailing slash. */
@@ -72,11 +61,11 @@ function readPem(raw: string): string {
 	return Buffer.from(trimmed, "base64").toString("utf8");
 }
 
-/** Null when linking isn't configured on this deployment. */
+/** Null when linking isn't configured on this deployment (no signing key, or
+ *  no credentials key to encrypt the minted token). */
 export function icOauthConfig(): IcOauthConfig | null {
 	const rawKey = process.env.SHEETS_OAUTH_PRIVATE_KEY;
-	const stateSecret = process.env.SHEETS_CREDENTIALS_KEY;
-	if (!rawKey || !stateSecret) return null;
+	if (!rawKey || !process.env.SHEETS_CREDENTIALS_KEY) return null;
 	const apiBase = (process.env.INGRAM_CLOUD_API_BASE ?? IC_API_BASE_DEFAULT).replace(
 		/\/+$/,
 		"",
@@ -88,10 +77,9 @@ export function icOauthConfig(): IcOauthConfig | null {
 			process.env.INGRAM_CLOUD_CONSOLE_URL ?? IC_CONSOLE_URL_DEFAULT
 		).replace(/\/+$/, ""),
 		clientId: `${origin}/oauth/client.json`,
-		redirectUri: `${origin}${FLIGHT_COOKIE_PATH}/callback`,
+		redirectUri: `${origin}${CONNECT_PATH}/callback`,
 		jwksUri: `${origin}/oauth/jwks.json`,
 		privateKeyPem: readPem(rawKey),
-		stateSecret,
 	};
 }
 
@@ -132,76 +120,10 @@ function b64url(buf: Buffer): string {
 	return buf.toString("base64url");
 }
 
-export type Flight = {
-	userId: string;
-	verifier: string;
-	nonce: string;
-	/** Same-origin path to land on after the link completes. */
-	returnTo: string;
-};
-
-/** A path on this origin, or the default — never an open redirect. */
+/** A path on this origin, or the default: never an open redirect. */
 export function safeReturnPath(raw: string | null | undefined): string {
-	if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\")) {
-		return DEFAULT_RETURN_PATH;
-	}
-	return raw.length > 512 ? DEFAULT_RETURN_PATH : raw;
-}
-
-/** Mint a fresh in-flight record and its signed cookie value. */
-export function startFlight(
-	cfg: IcOauthConfig,
-	userId: string,
-	returnTo: string,
-): { flight: Flight; cookie: string } {
-	const flight: Flight = {
-		userId,
-		verifier: b64url(randomBytes(32)),
-		nonce: b64url(randomBytes(16)),
-		returnTo: safeReturnPath(returnTo),
-	};
-	const payload = b64url(
-		Buffer.from(JSON.stringify({ ...flight, e: Date.now() + FLIGHT_TTL_MS })),
-	);
-	const sig = createHmac("sha256", `ic-link:${cfg.stateSecret}`)
-		.update(payload)
-		.digest("base64url");
-	return { flight, cookie: `${payload}.${sig}` };
-}
-
-const flightShape = z.object({
-	userId: z.string().min(1),
-	verifier: z.string().min(32),
-	nonce: z.string().min(8),
-	returnTo: z.string().min(1),
-	e: z.number(),
-});
-
-/** Recover the in-flight record from its cookie, or null if forged/expired. */
-export function readFlight(cfg: IcOauthConfig, cookie: string): Flight | null {
-	const [payload, sig] = cookie.split(".");
-	if (!payload || !sig) return null;
-	const expected = createHmac("sha256", `ic-link:${cfg.stateSecret}`)
-		.update(payload)
-		.digest("base64url");
-	const a = Buffer.from(sig);
-	const b = Buffer.from(expected);
-	if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-	let parsed: z.infer<typeof flightShape>;
-	try {
-		parsed = flightShape.parse(
-			JSON.parse(Buffer.from(payload, "base64url").toString("utf8")),
-		);
-	} catch {
-		return null;
-	}
-	if (parsed.e < Date.now()) return null;
-	return {
-		userId: parsed.userId,
-		verifier: parsed.verifier,
-		nonce: parsed.nonce,
-		returnTo: safeReturnPath(parsed.returnTo),
-	};
+	const path = safeNext(raw);
+	return path && path.length <= 512 ? path : DEFAULT_RETURN_PATH;
 }
 
 /**
@@ -216,18 +138,18 @@ const APP_SCOPES = ["runs:read", "runs:write"];
 
 /** Where to send the browser: IC's authorize endpoint, asking for an app grant
  *  (no `resource`) scoped to what Sheets actually does. */
-export function authorizeUrl(cfg: IcOauthConfig, flight: Flight): string {
+export function authorizeUrl(
+	cfg: IcOauthConfig,
+	params: { state: string; challenge: string },
+): string {
 	const u = new URL(`${cfg.apiBase}/oauth/authorize`);
 	u.searchParams.set("response_type", "code");
 	u.searchParams.set("client_id", cfg.clientId);
 	u.searchParams.set("redirect_uri", cfg.redirectUri);
 	u.searchParams.set("scope", APP_SCOPES.join(" "));
-	u.searchParams.set(
-		"code_challenge",
-		createHash("sha256").update(flight.verifier).digest("base64url"),
-	);
+	u.searchParams.set("code_challenge", params.challenge);
 	u.searchParams.set("code_challenge_method", "S256");
-	u.searchParams.set("state", flight.nonce);
+	u.searchParams.set("state", params.state);
 	return u.toString();
 }
 
@@ -273,7 +195,7 @@ export class IcOauthError extends Error {
 /** Redeem the code for the project token. */
 export async function exchangeCode(
 	cfg: IcOauthConfig,
-	flight: Flight,
+	verifier: string,
 	code: string,
 ): Promise<{ token: string; scope: string }> {
 	const form = new URLSearchParams({
@@ -281,7 +203,7 @@ export async function exchangeCode(
 		code,
 		client_id: cfg.clientId,
 		redirect_uri: cfg.redirectUri,
-		code_verifier: flight.verifier,
+		code_verifier: verifier,
 		client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
 		client_assertion: await clientAssertion(cfg),
 	});
